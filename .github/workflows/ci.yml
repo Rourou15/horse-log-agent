@@ -1,0 +1,151 @@
+name: CI/CD - Evaluation-Gated Agent Pipeline
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Phase 1a: Fast pre-merge checks + automated offline evaluation gate
+  quality-and-eval-gate:
+    name: Lint, Tests & Eval Gate
+    runs-on: ubuntu-latest
+    env:
+      GOOGLE_GENAI_USE_ENTERPRISE: "FALSE"
+      GOOGLE_GENAI_USE_VERTEXAI: "FALSE"
+      USE_SECRET_MANAGER: "false"
+      ENABLE_CLOUD_TRACE: "false"
+      ENABLE_CLOUD_DLP: "false"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies (frozen lockfile)
+        run: uv sync --frozen
+
+      - name: Secret & repository hygiene check
+        run: |
+          if git ls-files | grep -E '(^|/)\.env$|\.db$'; then
+            echo "ERROR: .env or SQLite .db file is tracked in Git!"
+            exit 1
+          fi
+          if git grep -nE 'AI[z]a[0-9A-Za-z_-]{30,}|-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----' -- ':!uv.lock' ':!.github/workflows/ci.yml'; then
+            echo "ERROR: Potential hardcoded credential detected!"
+            exit 1
+          fi
+
+      - name: Lint with Ruff
+        run: uv run ruff check app evals tests/test_horse_log.py --select E,F,I,B,UP --ignore E501
+
+      - name: Run unit & contract tests
+        run: uv run pytest tests/test_horse_log.py -v
+
+      - name: Run automated evaluation gate (must score >= 0.95)
+        run: uv run python -m evals.run_eval --threshold 0.95 --output evals/last_report.json
+
+      - name: Upload evaluation report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-report
+          path: evals/last_report.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # Phase 1b: Infrastructure as Code validation (no cloud credentials required)
+  terraform-validate:
+    name: Terraform Format & Validate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      - name: Terraform fmt check
+        run: terraform -chdir=deployment/terraform/single-project fmt -check
+
+      - name: Terraform init (backend disabled)
+        run: terraform -chdir=deployment/terraform/single-project init -backend=false
+
+      - name: Terraform validate
+        run: terraform -chdir=deployment/terraform/single-project validate
+
+  # Phase 2: Post-merge staging deployment (opt-in via repo variable GCP_PROJECT_ID)
+  deploy-staging:
+    name: Deploy to Staging (Agent Runtime)
+    needs: [quality-and-eval-gate, terraform-validate]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.GCP_PROJECT_ID != ''
+    runs-on: ubuntu-latest
+    environment: staging
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (Workload Identity Federation)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.WIF_SERVICE_ACCOUNT }}
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install google-agents-cli
+        run: uv tool install google-agents-cli
+
+      - name: Dry-run and deploy to staging
+        run: |
+          agents-cli deploy --dry-run --project "${{ vars.GCP_PROJECT_ID }}"
+          agents-cli deploy --project "${{ vars.GCP_PROJECT_ID }}"
+
+  # Phase 3: Gated production release (requires GitHub Environment manual approval)
+  deploy-production:
+    name: Deploy to Production (HITL Gate)
+    needs: [deploy-staging]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.GCP_PROD_PROJECT_ID != ''
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (Workload Identity Federation)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROD_PROVIDER }}
+          service_account: ${{ vars.WIF_PROD_SERVICE_ACCOUNT }}
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install google-agents-cli
+        run: uv tool install google-agents-cli
+
+      - name: Deploy to production
+        run: agents-cli deploy --project "${{ vars.GCP_PROD_PROJECT_ID }}"
